@@ -19,19 +19,24 @@ import (
 func NewArrowResult(ctx context.Context, client *databricks.WorkspaceClient, response *sql.StatementResponse, debugf func(string, ...any)) QueryResult {
 	return &arrowResult{
 		ctx:      ctx,
-		client:   client,
 		response: response,
 		debugf:   debugf,
+		fetchChunk: func(ctx context.Context, statementID string, chunkIndex int) (*sql.ResultData, error) {
+			return client.StatementExecution.GetStatementResultChunkN(ctx, sql.GetStatementResultChunkNRequest{
+				StatementId: statementID,
+				ChunkIndex:  chunkIndex,
+			})
+		},
 	}
 }
 
 // arrowResult implements QueryResult by fetching Arrow IPC data
 // from external links provided by the Databricks API.
 type arrowResult struct {
-	ctx      context.Context
-	client   *databricks.WorkspaceClient
-	response *sql.StatementResponse
-	debugf   func(string, ...any)
+	ctx        context.Context
+	response   *sql.StatementResponse
+	debugf     func(string, ...any)
+	fetchChunk func(ctx context.Context, statementID string, chunkIndex int) (*sql.ResultData, error)
 }
 
 func (r *arrowResult) StatementID() string {
@@ -56,33 +61,51 @@ func (r *arrowResult) Chunks() iter.Seq2[arrow.RecordBatch, error] {
 			return
 		}
 
-		// Process external links from the initial response
-		for _, link := range r.response.Result.ExternalLinks {
-			if !r.yieldRecordsFromLink(link, yield) {
+		var rows int64
+		countingYield := func(batch arrow.RecordBatch, err error) bool {
+			if batch != nil {
+				rows += batch.NumRows()
+			}
+			return yield(batch, err)
+		}
+
+		chunk := r.response.Result
+		for {
+			for _, link := range chunk.ExternalLinks {
+				if !r.yieldRecordsFromLink(link, countingYield) {
+					return
+				}
+			}
+			next := nextChunkIndex(chunk)
+			if next == 0 {
+				break
+			}
+			r.debugf("fetching chunk %d", next)
+			var err error
+			chunk, err = r.fetchChunk(r.ctx, r.response.StatementId, next)
+			if err != nil {
+				yield(nil, fmt.Errorf("failed to fetch chunk %d: %w", next, err))
 				return
 			}
 		}
 
-		// Fetch additional chunks if indicated
-		nextChunk := r.response.Result.NextChunkIndex
-		for nextChunk > 0 {
-			r.debugf("fetching chunk %d", nextChunk)
-			chunk, err := r.client.StatementExecution.GetStatementResultChunkN(r.ctx, sql.GetStatementResultChunkNRequest{
-				StatementId: r.response.StatementId,
-				ChunkIndex:  nextChunk,
-			})
-			if err != nil {
-				yield(nil, fmt.Errorf("failed to fetch chunk %d: %w", nextChunk, err))
-				return
-			}
-			for _, link := range chunk.ExternalLinks {
-				if !r.yieldRecordsFromLink(link, yield) {
-					return
-				}
-			}
-			nextChunk = chunk.NextChunkIndex
+		if m := r.response.Manifest; m != nil && rows != m.TotalRowCount {
+			yield(nil, fmt.Errorf("received %d rows, but the result has %d", rows, m.TotalRowCount))
 		}
 	}
+}
+
+// nextChunkIndex returns the index of the chunk following the given result
+// data, or 0 if there is none. With EXTERNAL_LINKS disposition, the API
+// reports this on each link rather than on the result data itself.
+func nextChunkIndex(chunk *sql.ResultData) int {
+	if chunk.NextChunkIndex > 0 {
+		return chunk.NextChunkIndex
+	}
+	if n := len(chunk.ExternalLinks); n > 0 {
+		return chunk.ExternalLinks[n-1].NextChunkIndex
+	}
+	return 0
 }
 
 // yieldRecordsFromLink downloads Arrow IPC data from an external link

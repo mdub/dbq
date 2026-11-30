@@ -2,6 +2,12 @@ package result
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -201,5 +207,98 @@ func TestReadArrowStream_Empty(t *testing.T) {
 		if rec.NumRows() != 0 {
 			t.Errorf("expected 0 rows, got %d", rec.NumRows())
 		}
+	}
+}
+
+func int64Stream(t *testing.T, values ...int64) []byte {
+	t.Helper()
+	schema := arrow.NewSchema([]arrow.Field{{Name: "x", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	return buildArrowStream(t, schema, func(b *array.RecordBuilder) {
+		for _, v := range values {
+			b.Field(0).(*array.Int64Builder).Append(v)
+		}
+	})
+}
+
+func serveChunks(t *testing.T, chunks ...[]byte) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		i, err := strconv.Atoi(strings.TrimPrefix(req.URL.Path, "/"))
+		if err != nil || i < 0 || i >= len(chunks) {
+			http.NotFound(w, req)
+			return
+		}
+		_, _ = w.Write(chunks[i])
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func collectInt64s(t *testing.T, r *arrowResult) ([]int64, error) {
+	t.Helper()
+	var got []int64
+	for batch, err := range r.Chunks() {
+		if err != nil {
+			return got, err
+		}
+		col := batch.Column(0).(*array.Int64)
+		for i := 0; i < col.Len(); i++ {
+			got = append(got, col.Value(i))
+		}
+	}
+	return got, nil
+}
+
+func TestChunks_FollowsNextChunkIndexOnLinks(t *testing.T) {
+	srv := serveChunks(t, int64Stream(t, 1, 2), int64Stream(t, 3), int64Stream(t, 4, 5))
+	link := func(i, next int) sql.ExternalLink {
+		return sql.ExternalLink{ChunkIndex: i, NextChunkIndex: next, ExternalLink: fmt.Sprintf("%s/%d", srv.URL, i)}
+	}
+
+	var fetched []int
+	r := &arrowResult{
+		ctx: context.Background(),
+		response: &sql.StatementResponse{
+			StatementId: "stmt",
+			Manifest:    &sql.ResultManifest{TotalRowCount: 5, TotalChunkCount: 3},
+			Result:      &sql.ResultData{ExternalLinks: []sql.ExternalLink{link(0, 1)}},
+		},
+		debugf: func(string, ...any) {},
+		fetchChunk: func(_ context.Context, statementID string, i int) (*sql.ResultData, error) {
+			fetched = append(fetched, i)
+			next := i + 1
+			if next == 3 {
+				next = 0
+			}
+			return &sql.ResultData{ExternalLinks: []sql.ExternalLink{link(i, next)}}, nil
+		},
+	}
+
+	got, err := collectInt64s(t, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(got) != "[1 2 3 4 5]" {
+		t.Errorf("got rows %v, want [1 2 3 4 5]", got)
+	}
+	if fmt.Sprint(fetched) != "[1 2]" {
+		t.Errorf("fetched chunks %v, want [1 2]", fetched)
+	}
+}
+
+func TestChunks_ErrorsWhenRowsAreMissing(t *testing.T) {
+	srv := serveChunks(t, int64Stream(t, 1, 2))
+	r := &arrowResult{
+		ctx: context.Background(),
+		response: &sql.StatementResponse{
+			Manifest: &sql.ResultManifest{TotalRowCount: 3},
+			Result:   &sql.ResultData{ExternalLinks: []sql.ExternalLink{{ExternalLink: srv.URL + "/0"}}},
+		},
+		debugf: func(string, ...any) {},
+	}
+
+	_, err := collectInt64s(t, r)
+	if err == nil || !strings.Contains(err.Error(), "received 2 rows, but the result has 3") {
+		t.Errorf("got error %v, want row-count mismatch", err)
 	}
 }
